@@ -1,0 +1,240 @@
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: boucio-otel-collector
+  namespace: opentelemetry
+spec:
+  mode: daemonset
+  hostNetwork: true
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8889"
+  # Memory request = typical use, limit = headroom over the observed peak (about 136Mi).
+  # No CPU limit, so the collector is never throttled.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  # DATADOG-PAID: DD_API_KEY is only consumed by the (commented) Datadog exporter below.
+  # Uncomment this env together with that exporter when moving to paid Datadog.
+  # env:
+  #   - name: DD_API_KEY
+  #     valueFrom:
+  #       secretKeyRef:
+  #         name: datadog-secret
+  #         key: api-key
+  # No spec.image on purpose: the operator uses its default collector image
+  # (manager.collectorImage in base.values.yaml, contrib at the operator's version), so
+  # this collector is upgraded together with the operator.
+  config:
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+      jaeger:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:14250
+          thrift_binary:
+            endpoint: 0.0.0.0:6832
+          thrift_compact:
+            endpoint: 0.0.0.0:6831
+          thrift_http:
+            endpoint: 0.0.0.0:14268
+      zipkin:
+        endpoint: 0.0.0.0:9411
+      host_metrics:
+        collection_interval: 10s
+        scrapers:
+          cpu: {}
+          disk: {}
+          # No filesystem scraper: without a host root mount and root_path it reports the
+          # container's own filesystem, and node-exporter plus Datadog already cover node disks.
+          load: {}
+          memory: {}
+          network: {}
+          paging: {}
+          # The contrib image has no /etc/passwd, so resolving process owners fails every scrape.
+          process:
+            mute_process_user_error: true
+          processes: {}
+      kubelet_stats:
+        collection_interval: 10s
+        auth_type: serviceAccount
+        # $$ escapes the var so Flux's postBuild substitution leaves it for the collector to
+        # expand at runtime (single $ would be replaced/emptied by Flux).
+        endpoint: https://$${K8S_NODE_NAME}:10250
+        insecure_skip_verify: true
+
+    processors:
+      batch:
+        timeout: 1s
+        send_batch_size: 1024
+      # Percentages of the container memory limit (spec.resources), so the limiter starts
+      # refusing data before the kernel OOM-kills the collector.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 20
+      resource:
+        attributes:
+          - key: environment
+            # Resolved by Flux from the cluster-vars ConfigMap (single $ = Flux-substituted).
+            value: "${ENVIRONMENT_ID}"
+            action: upsert
+      k8s_attributes:
+        auth_type: serviceAccount
+        passthrough: false
+        extract:
+          metadata:
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.deployment.name
+            - k8s.namespace.name
+            - k8s.node.name
+            - k8s.pod.start_time
+      # No tail_sampling (removed 2026-11-30): every span is forwarded to Jaeger, which
+      # keeps the last jaeger_storage max_traces traces in memory. The old policy kept a
+      # trace only if it was slower than 100 ms or had status ERROR/OK, and a fast,
+      # successful HTTP request has status UNSET, so ordinary API calls never reached
+      # Jaeger. It could not work here anyway: this collector is a DaemonSet behind a
+      # Service, so a trace's spans land on different pods, and tail sampling needs to
+      # see the whole trace in one place (with num_traces: 100 it also cut traces into
+      # fragments). Reintroduce sampling, if volume ever requires it, with a
+      # trace-id-aware layer (a loadbalancing exporter in front of one sampling
+      # collector) or head sampling in the SDKs.
+
+    exporters:
+      # DATADOG-PAID: uncomment to route signals to Datadog (paid APM / Logs), and re-add `otlp`
+      # to the pipeline exporter lists below. $$ keeps the key for the collector (not Flux).
+      # otlp:
+      #   endpoint: "https://trace.agent.datadoghq.com:443"
+      #   headers:
+      #     "dd-api-key": "$${DD_API_KEY}"
+      otlp_grpc/jaeger:
+        endpoint: "jaeger-v2-collector.opentelemetry.svc.cluster.local:4317"
+        tls:
+          insecure: true
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        namespace: otel
+        send_timestamps: true
+        metric_expiration: 180m
+        # Every resource attribute becomes a label (service_name, k8s_*, environment).
+        # Replaces resource_to_telemetry_conversion, which collector 0.166 turns off by
+        # default; the boucio-app-* Grafana dashboards group by service_name.
+        resource_constant_labels:
+          included: ["*"]
+      # Temporary sink so the logs pipeline stays valid until a durable log store exists.
+      # Swap for a real exporter (e.g. Loki, or uncomment the Datadog otlp exporter) to make
+      # logs durable — see OBSERVABILITY_DESIGN.md §8.
+      debug:
+        verbosity: normal
+
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+      pprof:
+        endpoint: 0.0.0.0:1777
+      zpages:
+        endpoint: 0.0.0.0:55679
+
+    service:
+      extensions: [health_check, pprof, zpages]
+      pipelines:
+        # k8s_attributes must run before batch: it matches data to a pod by the client's
+        # connection IP, and batch drops that connection context.
+        traces:
+          receivers: [otlp, jaeger, zipkin]
+          processors: [memory_limiter, k8s_attributes, resource, batch]
+          # DATADOG-PAID: add `otlp` back to also export traces to Datadog APM.
+          exporters: [otlp_grpc/jaeger]
+        metrics:
+          receivers: [otlp, host_metrics, kubelet_stats]
+          processors: [memory_limiter, k8s_attributes, resource, batch]
+          # DATADOG-PAID: add `otlp` back to also export metrics to Datadog.
+          exporters: [prometheus]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, k8s_attributes, resource, batch]
+          # Logs are received but not stored durably yet — `debug` keeps the pipeline valid.
+          # DATADOG-PAID: replace `debug` with `otlp` to route logs to Datadog Logs.
+          exporters: [debug]
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: jaeger-v2
+  namespace: opentelemetry
+spec:
+  # JAEGER_VERSION comes from Flux postBuild substitution: each env's
+  # flux-system/otel-collectors-base-kustomization.yaml holds it, and Flux image
+  # automation (jaeger-imgpolicy, semver 2.x) bumps it to the latest 2.x release.
+  image: jaegertracing/jaeger:${JAEGER_VERSION}
+  mode: deployment
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8888"
+  # Traces live in memory (max_traces below), so the peak grows with traffic (about 383Mi
+  # observed). No CPU limit.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 160Mi
+    limits:
+      memory: 576Mi
+  config:
+    extensions:
+      jaeger_storage:
+        backends:
+          local_memory:
+            memory:
+              max_traces: 10000
+      jaeger_query:
+        storage:
+          traces: local_memory
+        http:
+          endpoint: 0.0.0.0:16686
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      batch: {}
+    exporters:
+      jaeger_storage_exporter:
+        trace_storage: local_memory
+    service:
+      extensions: [jaeger_storage, jaeger_query]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [jaeger_storage_exporter]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger-v2-nodeport
+  namespace: opentelemetry
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: opentelemetry-collector
+    app.kubernetes.io/instance: opentelemetry.jaeger-v2
+  ports:
+    - name: jaeger-ui
+      port: 16686
+      targetPort: 16686
+      nodePort: 30686
+    - name: jaeger-query-grpc
+      port: 16685
+      targetPort: 16685
