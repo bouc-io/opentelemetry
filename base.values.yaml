@@ -1,0 +1,40 @@
+# Values for the opentelemetry-operator chart, shared by every environment.
+#
+# Only the settings that differ from the chart defaults belong here. Flux tracks the
+# chart with the "0.x" range, and the chart validates its values against a schema, so a
+# setting removed upstream fails the upgrade at render time instead of being ignored.
+# Do not paste the chart's full default values back in.
+
+manager:
+  # Default image for collectors that set no spec.image (boucio-otel-collector). The tag
+  # is left to the chart, which sets it to the operator version, so the collector
+  # follows every operator upgrade.
+  collectorImage:
+    repository: otel/opentelemetry-collector-contrib
+
+  # Metrics on the chart's default port 8443, over HTTPS with authentication: the
+  # operator checks each caller's token (TokenReview + SubjectAccessReview on /metrics).
+  # Prometheus scrapes it with its own service account token through the
+  # `opentelemetry-operator` job in the prometheus values, not through pod annotations
+  # (the annotation job sends no token).
+  metrics:
+    secure: true
+
+  # Lets the operator create the RBAC that the k8s_attributes processor and the
+  # kubelet_stats receiver need.
+  createRbacPermissions: true
+
+  # Measured about 47Mi typical, 54Mi peak. No CPU limit.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+# Webhook certificates come from cert-manager, not from a chart-generated certificate.
+admissionWebhooks:
+  certManager:
+    enabled: true
+  autoGenerateCert:
+    enabled: false

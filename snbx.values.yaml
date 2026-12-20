@@ -1,0 +1,10 @@
+# Sandbox cluster domain override
+clusterDomain: ${CLUSTER_DOMAIN}
+
+# Two operator replicas on sandbox (leader election is on by default, so the second is a
+# standby; the admission webhook serves from both). The Jaeger and collector CRs stay at one.
+replicaCount: 2
+pdb:
+  create: true
+  minAvailable: ""
+  maxUnavailable: 1
